@@ -81,7 +81,7 @@ func init() {
 	}
 }
 
-func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, conn *amqp.Connection, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {
+func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, conn *amqp.Connection, exPath string, runtimeCtx *core.RuntimeContext, lifetimeCtx context.Context) *gin.Engine {
 	registry := whatsmeow_service.NewClientRegistry()
 
 	loggerWrapper := logger_wrapper.NewLoggerManager(config)
@@ -240,6 +240,11 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 	if config.ConnectOnStartup {
 		go whatsmeowService.ConnectOnStartup(config.ClientName)
 	}
+
+	// Sweep de runtimes zumbi: recupera instancias com runtime vivo e socket
+	// morto quando os gatilhos normais de reconexao (evento Disconnected,
+	// KeepAliveTimeout, falha de envio, chamada explicita) deixam de chegar.
+	go whatsmeowService.StartReconnectSweep(lifetimeCtx)
 
 	r.GET("/ws", func(c *gin.Context) {
 		token := c.Query("token")
@@ -401,13 +406,15 @@ func main() {
 		logger.LogInfo("RabbitMQ URL not configured, skipping RabbitMQ connection")
 	}
 
-	r := setupRouter(db, authDB, sqliteDB, cfg, conn, exPath, runtimeCtx)
+	// Contexto de vida do processo: os loops de fundo (sweep de reconexao e
+	// heartbeat de licenca) param juntos no shutdown.
+	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
+	defer lifetimeCancel()
+
+	r := setupRouter(db, authDB, sqliteDB, cfg, conn, exPath, runtimeCtx, lifetimeCtx)
 
 	// Graceful shutdown with heartbeat
-	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
-	defer heartbeatCancel()
-
-	core.StartHeartbeat(heartbeatCtx, runtimeCtx, startTime)
+	core.StartHeartbeat(lifetimeCtx, runtimeCtx, startTime)
 
 	srv := &http.Server{
 		Addr:    ":" + os.Getenv("SERVER_PORT"),
@@ -427,8 +434,8 @@ func main() {
 	<-quit
 	logger.LogInfo("[SHUTDOWN] Signal received, shutting down...")
 
-	// Stop heartbeat loop
-	heartbeatCancel()
+	// Stop background loops (reconnect sweep + license heartbeat)
+	lifetimeCancel()
 
 	core.Shutdown(runtimeCtx)
 

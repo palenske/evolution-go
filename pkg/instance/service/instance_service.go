@@ -303,7 +303,11 @@ func (i instances) Reconnect(instance *instance_model.Instance) error {
 		return err
 	}
 
-	return i.whatsmeowService.ReconnectClient(instance.Id)
+	// Caminho explicito (HTTP /instance/reconnect): quem chamou esta pedindo a
+	// reconexao AGORA, entao o backoff de retries automaticos nao pode bloquear
+	// a chamada — um 500 aqui consumia a tentativa unica de recuperacao do
+	// consumidor e deixava a instancia offline ate a janela expirar.
+	return i.whatsmeowService.ReconnectClientExplicit(instance.Id)
 }
 
 func (i instances) Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error) {

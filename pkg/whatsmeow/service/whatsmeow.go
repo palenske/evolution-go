@@ -57,6 +57,8 @@ type WhatsmeowService interface {
 	ConnectOnStartup(clientName string)
 	StartInstance(instanceId string) error
 	ReconnectClient(instanceId string) error
+	ReconnectClientExplicit(instanceId string) error
+	StartReconnectSweep(ctx context.Context)
 	ClearInstanceCache(instanceId string, token string) error
 	CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte)
 	SendToGlobalQueues(event string, jsonData []byte, userId string)
@@ -193,11 +195,41 @@ type ProxyConfig struct {
 	Username string `json:"username"`
 }
 
+// ReconnectClient e o caminho AUTOMATICO de reconexao (evento Disconnected,
+// KeepAliveTimeout, retry de envio): obedece ao backoff por instancia, que
+// protege os proprios retries contra a espiral de restart/QR (instancia
+// logada-out gerando QR infinito: upstream #197 mediu 1135 QRs em 50min).
 func (w *whatsmeowService) ReconnectClient(instanceId string) error {
+	return w.reconnectClient(instanceId, false)
+}
+
+// ReconnectClientExplicit e o caminho DELIBERADO (POST /instance/reconnect, cron
+// de recuperacao do consumidor): ignora o backoff ativo — quem chama esta
+// decidindo reconectar agora — mas continua registrando a falha, para que os
+// retries automaticos permanecam espacados.
+//
+// Sem este caminho uma chamada explicita morria em `500 reconnect backoff
+// active`; quando o chamador tem uma tentativa unica por janela (o cron do Powzz
+// guarda uma por 24h) a instancia ficava offline ate a janela expirar.
+func (w *whatsmeowService) ReconnectClientExplicit(instanceId string) error {
+	return w.reconnectClient(instanceId, true)
+}
+
+// reconnectBackoffGate devolve (restante, bloqueada) para uma tentativa de
+// reconexao. Chamada explicita nunca e bloqueada.
+func (w *whatsmeowService) reconnectBackoffGate(instanceId string, explicit bool) (time.Duration, bool) {
+	if explicit {
+		return 0, false
+	}
+	remaining := w.registry.ReconnectBackoffRemaining(instanceId)
+	return remaining, remaining > 0
+}
+
+func (w *whatsmeowService) reconnectClient(instanceId string, explicit bool) error {
 	// Backoff: instancia em espiral de restart (ex.: logada-out gerando QR
 	// infinito) nao deve ser reconectada imediatamente — upstream #197 mediu
 	// 1135 QRs em 50min sem isto. Zera no evento Connected.
-	if remaining := w.registry.ReconnectBackoffRemaining(instanceId); remaining > 0 {
+	if remaining, blocked := w.reconnectBackoffGate(instanceId, explicit); blocked {
 		w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] Reconnect backoff active, skipping — retry in %s", instanceId, remaining.Round(time.Second))
 		metrics.IncReconnect("backoff")
 		return fmt.Errorf("reconnect backoff active for %s (retry in %s)", instanceId, remaining.Round(time.Second))
